@@ -8,6 +8,7 @@ const complianceRepository = require('../repositories/employeeWorkLogComplianceR
 const dateHelper = require('../helpers/dateHelper');
 const { getPaginationParams, getPaginationMeta } = require('../utils/pagination');
 const emailLogService = require('./emailLogService');
+const monthlyCapService = require('./monthlyCapService');
 const { intersectCompanyIdsWithEntity, intersectIdsWithBuHierarchy } = require('./companyAccessControlService');
 const { parseIdList } = require('../utils/idListParser');
 const {
@@ -24,9 +25,11 @@ const logger = require('../utils/logger');
  *  1. getReport   — paginated list of employees below the hours threshold.
  *  2. sendReminder — verify employee is still below threshold, then email them.
  *
- * THRESHOLDS (hard-coded per specification):
- *   Date  mode → 8 hours
- *   Month mode → 160 hours
+ * THRESHOLDS:
+ *   Date  mode → 8 hours (fixed)
+ *   Month mode → the Monthly Cap Hours setting (monthlyCapService.getCapForMonth: the cap the month was
+ *                synced with, else the latest Admin setting) — the same number the capacity reports use.
+ *                MONTH_THRESHOLD (160) is only the fixed figure other screens (PM Dashboard) still use.
  *
  * EMPLOYEE VISIBILITY:
  *   Delegates entirely to resolveAuthorizedEmployeeIds(), which reuses
@@ -83,7 +86,7 @@ function emailDeliveryError(message) {
  * periodLabel  — human-readable string for the email body.
  * periodMeta   — structured object returned in the API response.
  */
-function resolvePeriod(params) {
+async function resolvePeriod(params) {
   if (params.date) {
     return {
       startDate: params.date,
@@ -105,7 +108,7 @@ function resolvePeriod(params) {
   return {
     startDate,
     endDate,
-    threshold: MONTH_THRESHOLD,
+    threshold: await monthlyCapService.getCapForMonth(params.month, params.year),
     periodLabel,
     periodMeta: { type: 'month', month: params.month, year: params.year },
   };
@@ -164,7 +167,7 @@ async function resolveAuthorizedEmployeeIds(authContext, companyIds) {
  * @returns {Promise<object>}
  */
 async function getReport(query, authContext, companyIds) {
-  const { startDate, endDate, threshold, periodMeta } = resolvePeriod(query);
+  const { startDate, endDate, threshold, periodMeta } = await resolvePeriod(query);
 
   // BU narrowing — entityIds/businessUnitIds (comma-separated multi-select)
   // compose with the legacy single-value company_id (both narrow the same
@@ -238,7 +241,7 @@ async function getReport(query, authContext, companyIds) {
  * @returns {Promise<object>}
  */
 async function sendReminder(body, authContext, companyIds) {
-  const { startDate, endDate, threshold, periodLabel } = resolvePeriod(body);
+  const { startDate, endDate, threshold, periodLabel } = await resolvePeriod(body);
 
   // ── 1. Authorisation: is the target employee in the caller's scope? ────────
   const authorisedIds = await resolveAuthorizedEmployeeIds(authContext, companyIds);
@@ -363,7 +366,7 @@ async function sendReminder(body, authContext, companyIds) {
  * @returns {Promise<object>}
  */
 async function sendBulkReminder(body, authContext, companyIds) {
-  const { startDate, endDate, threshold, periodLabel } = resolvePeriod(body);
+  const { startDate, endDate, threshold, periodLabel } = await resolvePeriod(body);
 
   // ── 1. Resolve the authorised employee set ─────────────────────────────────
   // If the caller supplied company_ids (multi-select BU filter, comma-
