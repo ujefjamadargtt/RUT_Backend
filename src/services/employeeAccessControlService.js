@@ -154,7 +154,10 @@ const resolveEmployeeAccessWhere = async ({ userId, employeeId, companyId, hiera
   //     owns (transitively) — the regular business Employees within that
   //     sub-hierarchy.
   if (hierarchyRank === 2) {
-    const ownWhere = { [Op.or]: [{ id: employeeId }, { created_by: employeeId }] };
+    // admin_id = the tenant an Employee belongs to (set at create from the creator's BU / the Admin
+    // itself). It is what keeps an Employee created by this Admin's HR / BU Admin visible after that
+    // Employee was unmapped from every BU (no company_id, no BU membership, created_by = the HR).
+    const ownWhere = { [Op.or]: [{ id: employeeId }, { created_by: employeeId }, { admin_id: employeeId }] };
     const companyIds = await companyAccessControlService.resolveOwnedCompanyIds(hierarchyRank, employeeId);
     if (companyIds.length === 0) {
       return ownWhere;

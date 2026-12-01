@@ -83,7 +83,7 @@ test('Admin (rank 2) owning Entities is scoped to Employees they created OR Comp
   const opOr = Object.getOwnPropertySymbols(where)[0];
   const [ownWhere, companyWhere] = where[opOr];
   const ownOpOr = Object.getOwnPropertySymbols(ownWhere)[0];
-  assert.deepEqual(ownWhere[ownOpOr], [{ id: 1 }, { created_by: 1 }]);
+  assert.deepEqual(ownWhere[ownOpOr], [{ id: 1 }, { created_by: 1 }, { admin_id: 1 }]);
   const opIn = Object.getOwnPropertySymbols(companyWhere.company_id)[0];
   assert.deepEqual([...companyWhere.company_id[opIn]], [46, 47]);
   restore();
@@ -98,7 +98,7 @@ test('Admin (rank 2) owning zero Entities falls back to their own record plus Em
   });
 
   const opOr = Object.getOwnPropertySymbols(where)[0];
-  assert.deepEqual(where[opOr], [{ id: 1 }, { created_by: 1 }]);
+  assert.deepEqual(where[opOr], [{ id: 1 }, { created_by: 1 }, { admin_id: 1 }]);
   restore();
 });
 

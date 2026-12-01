@@ -133,21 +133,23 @@ const findAll = async (filters = {}, pagination = {}, sort = {}) => {
     where.designation = { [Op.iLike]: `%${designation}%` };
   }
 
+  // Business Unit / Role / search filters — see this function's doc comment. Collected into one `Op.and`
+  // array so they only NARROW the scope already in `where`: the search used to be written to `where[Op.or]`,
+  // which silently replaced the caller's own scope (accessWhere/employeeScope also live under Op.or) and
+  // let a search return Employees the same caller cannot see in the plain list.
+  const andConditions = [];
+
   // Full-text search across full_name, employee_code, designation
   if (search && search.trim()) {
     const term = `%${search.trim()}%`;
-    where[Op.or] = [
-      { full_name: { [Op.iLike]: term } },
-      { employee_code: { [Op.iLike]: term } },
-      { designation: { [Op.iLike]: term } },
-    ];
+    andConditions.push({
+      [Op.or]: [
+        { full_name: { [Op.iLike]: term } },
+        { employee_code: { [Op.iLike]: term } },
+        { designation: { [Op.iLike]: term } },
+      ],
+    });
   }
-
-  // Business Unit / Role filters — see this function's doc comment. `Op.and`
-  // is not used anywhere else in this function, so collecting both into one
-  // array here never collides with the `Op.or` key search may have just set
-  // above.
-  const andConditions = [];
 
   if (businessUnitId) {
     // The explicit list filter must follow the mapping table, not the

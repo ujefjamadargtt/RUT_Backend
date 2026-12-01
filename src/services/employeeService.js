@@ -13,6 +13,7 @@ const servicePORepository = require('../repositories/servicePORepository');
 const roleHierarchyService = require('./roleHierarchyService');
 const employeeAccessControlService = require('./employeeAccessControlService');
 const companyAccessControlService = require('./companyAccessControlService');
+const hrBusinessUnitScopeService = require('./hrBusinessUnitScopeService');
 const { createAuditLog } = require('../middlewares/auditLog');
 const { getPaginationParams, getPaginationMeta } = require('../utils/pagination');
 const { generateTemporaryPassword } = require('../utils/password');
@@ -231,6 +232,8 @@ async function attachRoleAndBusinessUnitInfo(employees) {
       name: grant.name,
       parent_business_unit_id: grant.parent_business_unit_id,
       parent_business_unit_name: grant.parent_business_unit_name,
+      entity_id: grant.entity_id ?? null,
+      entity_name: grant.entity_name ?? null,
     });
   });
 
@@ -273,6 +276,8 @@ async function attachBusinessUnitInfo(employees) {
       name: grant.name,
       parent_business_unit_id: grant.parent_business_unit_id,
       parent_business_unit_name: grant.parent_business_unit_name,
+      entity_id: grant.entity_id ?? null,
+      entity_name: grant.entity_name ?? null,
     });
   });
 
@@ -792,17 +797,22 @@ async function resolveBusinessUnitIds(businessUnitIds, companyId, ownedScope, al
       childIdsByParent.get(c.parent_business_unit_id).push(c.id);
     });
 
-    // A Parent the Employee already holds is only exempt if they ALSO already hold one of its
-    // Sub-BUs (any status — e.g. that Sub-BU was later deactivated). A legacy bare Parent mapping
-    // made before its Sub-BUs existed is NOT exempt: the Sub-BU is now compulsory.
+    // A Parent the Employee already holds is only exempt if they ALSO hold one of its Sub-BUs that STAYS
+    // after this save: a Sub-BU that is no longer active (e.g. deactivated later), or one outside the
+    // caller's reach (kept untouched). An active Sub-BU inside the caller's reach that this request drops
+    // does NOT count - removing every Sub-BU and keeping only the Parent must fail like a fresh mapping.
+    // A legacy bare Parent mapping made before its Sub-BUs existed is NOT exempt either.
     const mappedParentIds = parentIdsWithChildren.filter((parentId) => alreadyMappedIds.includes(parentId));
     const heldChildParentIds = new Set();
     if (mappedParentIds.length > 0 && alreadyMappedIds.length > 0) {
       const heldChildren = await Company.findAll({
         where: { id: { [Op.in]: alreadyMappedIds }, parent_business_unit_id: { [Op.in]: mappedParentIds }, is_deleted: false },
-        attributes: ['parent_business_unit_id'],
+        attributes: ['id', 'parent_business_unit_id', 'status'],
       });
-      heldChildren.forEach((c) => heldChildParentIds.add(c.parent_business_unit_id));
+      const reachIds = new Set((Array.isArray(ownedScope) ? ownedScope : [ownedScope]).map(Number));
+      heldChildren
+        .filter((c) => c.status !== 'active' || !reachIds.has(Number(c.id)))
+        .forEach((c) => heldChildParentIds.add(c.parent_business_unit_id));
     }
 
     const requestedSet = new Set(ids);
@@ -888,17 +898,37 @@ async function resolveDefaultRoleIds(roleIds) {
  * @returns {Promise<{ employee: object, temporaryPassword?: string }>}
  */
 const create = async (data, userId, ipAddress = null, authContext) => {
-  const companyId = authContext.companyId;
+  let companyId = authContext.companyId;
   const ownedScope = await companyAccessControlService.resolveActorCompanyScope(authContext);
   const {
     email,
     password,
     role_ids: roleIds = [],
-    business_unit_ids: businessUnitIds = [],
+    business_unit_ids: requestedBusinessUnitIds = [],
     primary_manager_employee_id: primaryManagerEmployeeId,
     secondary_manager_employee_id: secondaryManagerEmployeeId,
     ...employeeFields
   } = data;
+  let businessUnitIds = requestedBusinessUnitIds;
+
+  // HR only: exactly one assignable BU / Sub-BU -> applied automatically; several -> HR must pick (400 below
+  // otherwise). The employee is then placed in the BU(s) HR chose, never in whichever BU happens to be active
+  // in the X-Company-Id header (see hrBusinessUnitScopeService).
+  if (hrBusinessUnitScopeService.isHrActor(authContext)) {
+    const { leafIds } = await hrBusinessUnitScopeService.resolveHrAssignableBusinessUnits(authContext.employeeBusinessUnits);
+    if (businessUnitIds.length === 0) {
+      if (leafIds.length === 1) {
+        businessUnitIds = [leafIds[0]];
+      } else if (leafIds.length > 1) {
+        const err = badRequestError(hrBusinessUnitScopeService.HR_BUSINESS_UNIT_REQUIRED_MESSAGE);
+        err.code = 'HR_BUSINESS_UNIT_REQUIRED';
+        throw err;
+      }
+    }
+    if (businessUnitIds.length > 0) {
+      companyId = businessUnitIds.find((id) => leafIds.includes(id)) || businessUnitIds[0];
+    }
+  }
 
   if (secondaryManagerEmployeeId && secondaryManagerEmployeeId === primaryManagerEmployeeId) {
     throw badRequestError('Secondary Manager must be different from the Primary Manager.');
@@ -1124,7 +1154,10 @@ const update = async (id, data, userId, ipAddress = null, authContext) => {
     const existingBuIds = await employeeBusinessUnitRepository.findIdsByEmployeeId(id);
     const outOfReachExisting = existingBuIds.filter((buId) => !inReach(buId));
     const submittedInReachOrNew = businessUnitIds.filter((buId) => !outOfReachExisting.includes(buId));
-    const resolvedInReach = await resolveBusinessUnitIds(submittedInReachOrNew, companyId, assignmentScope, existingBuIds);
+    // companyId is deliberately NOT passed: on update the submitted list is the complete desired set. Passing
+    // the employee's legacy home company_id made resolveBusinessUnitIds() re-inject it (and its Parent) on
+    // every save, so that BU could never be unmapped.
+    const resolvedInReach = await resolveBusinessUnitIds(submittedInReachOrNew, null, assignmentScope, existingBuIds);
     resolvedBusinessUnitIds = [...new Set([...resolvedInReach, ...outOfReachExisting])];
 
     // Role-wise unmapping. Business Units belong to the Employee, not to a role. For an Employee
@@ -1154,6 +1187,12 @@ const update = async (id, data, userId, ipAddress = null, authContext) => {
       buExclusionsToClear = resolvedBusinessUnitIds;
       // Nothing is actually deleted from employee_business_units — only hidden per role.
       resolvedBusinessUnitIds = [...new Set([...existingBuIds, ...resolvedBusinessUnitIds])];
+    } else {
+      // No role-wise hiding applies here (the Employee no longer holds BU Admin next to other roles, or only
+      // holds BU Admin): drop any STALE exclusion rows for the BUs being kept, added or removed. Left behind
+      // by an earlier role-wise unmap, they made a freshly mapped BU read back as "not mapped" (the mapping
+      // GET and the BU switcher both hide every excluded BU), even though the save itself succeeded.
+      buExclusionsToClear = [...new Set([...existingBuIds, ...resolvedBusinessUnitIds])];
     }
   }
 
@@ -1172,12 +1211,35 @@ const update = async (id, data, userId, ipAddress = null, authContext) => {
     await assertValidManager(secondaryManagerEmployeeId, companyId, 'Secondary Manager');
   }
 
+  // employees.company_id is the legacy "home BU" column and still widens employeeScope() visibility, so it
+  // must not keep pointing at a BU the employee was just unmapped from: move it to one of the employee's
+  // remaining BUs (a Sub-BU / childless BU preferred), or clear it when no BU is left.
+  let syncedHomeCompanyId;
+  if (resolvedBusinessUnitIds !== null && existing.company_id != null && !resolvedBusinessUnitIds.includes(existing.company_id)) {
+    if (resolvedBusinessUnitIds.length === 0) {
+      syncedHomeCompanyId = null;
+    } else {
+      const remaining = await Company.findAll({
+        where: { id: { [Op.in]: resolvedBusinessUnitIds }, is_deleted: false },
+        attributes: ['id', 'parent_business_unit_id'],
+        raw: true,
+      });
+      const parentIds = new Set(remaining.map((company) => company.parent_business_unit_id).filter((pid) => pid != null));
+      const leaf = remaining.find((company) => !parentIds.has(company.id));
+      syncedHomeCompanyId = leaf ? leaf.id : resolvedBusinessUnitIds[0];
+    }
+  }
+
+  // Roles held right now - only needed to write the role-change audit entry after the save.
+  const rolesBefore = resolvedRoleIds !== undefined ? await employeeRoleRepository.findRolesByEmployeeId(id) : null;
+
   const oldValues = existing.toJSON();
   let updated;
 
   await sequelize.transaction(async (transaction) => {
     const updatePayload = { ...employeeFields, updated_by: userId };
     if (email) updatePayload.email = email;
+    if (syncedHomeCompanyId !== undefined) updatePayload.company_id = syncedHomeCompanyId;
 
     updated = await employeeRepository.update(id, updatePayload, companyId, { transaction });
 
@@ -1234,9 +1296,40 @@ const update = async (id, data, userId, ipAddress = null, authContext) => {
     ipAddress
   );
 
+  // Role change audit - one dedicated entry (ROLE_CHANGE) whenever the set of roles actually changed, e.g.
+  // HR -> Project Manager / Team Lead. Who did it and the role they acted in are stamped by createAuditLog.
+  if (rolesBefore) {
+    const beforeIds = new Set(rolesBefore.map((role) => role.id));
+    const afterIds = new Set(resolvedRoleIds);
+    const added = resolvedRoles.filter((role) => !beforeIds.has(role.id));
+    const removed = rolesBefore.filter((role) => !afterIds.has(role.id));
+    if (added.length > 0 || removed.length > 0) {
+      const names = (roles) => roles.map((role) => role.role_name);
+      const target = { employee_code: existing.employee_code, full_name: existing.full_name };
+      await createAuditLog(
+        userId,
+        'ROLE_CHANGE',
+        'employees',
+        id,
+        { ...target, role_ids: rolesBefore.map((role) => role.id), roles: names(rolesBefore) },
+        {
+          ...target,
+          role_ids: resolvedRoleIds,
+          roles: names(resolvedRoles),
+          roles_added: names(added),
+          roles_removed: names(removed),
+          changed_by_self: String(userId) === String(id),
+        },
+        ipAddress
+      );
+    }
+  }
+
   logger.info('Employee updated', { employeeId: id, userId });
 
-  const refreshed = await employeeRepository.findByIdWithEmail(id, companyId);
+  // Looked up by id only: access to this Employee was already authorized above, and after a Business Unit
+  // unmap the old company_id scope no longer matches (the row would come back null and the save would 500).
+  const refreshed = await employeeRepository.findByIdWithEmail(id, null);
   const [withManagers] = await attachManagers([toPlain(refreshed)]);
   const [withRolesAndBUs] = await attachRoleAndBusinessUnitInfo([withManagers]);
   return withRolesAndBUs;

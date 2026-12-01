@@ -8,6 +8,7 @@ const employeeBusinessUnitRepository = require('../repositories/employeeBusiness
 const employeeServicePOMappingService = require('./employeeServicePOMappingService');
 const { resolveOptionalCreateCompanyId, resolveTenantAdminId } = require('./companyAccessControlService');
 const { SUB_BU_HEADERS, ENTITY_HEADERS, normaliseName, splitNames, loadSubBusinessUnits, buildActorBusinessUnitLookup } = require('./importSubBusinessUnitService');
+const hrBusinessUnitScopeService = require('./hrBusinessUnitScopeService');
 const logger = require('../utils/logger');
 
 // Bulk-imported logins all get this same default password rather than a
@@ -521,6 +522,12 @@ async function importEmployees(filePath, userId, req) {
   // Role & BU Mapping screen (employeeService.resolveBUAssignmentScope()).
   const childrenByParent = await loadSubBusinessUnits([...buNameMap.values()].flat().map((c) => c.id));
 
+  // HR only: exactly one assignable BU / Sub-BU -> a row with a blank BU gets it automatically; several -> a
+  // blank BU is a row error (HR must name the BU / Sub-BU). Every other role keeps "blank = no BU mapping".
+  const hrRule = hrBusinessUnitScopeService.isHrActor({ hierarchyRank: req.hierarchyRank, roleNames: req.userRoles || [] })
+    ? await hrBusinessUnitScopeService.resolveHrAssignableBusinessUnits(req.employeeBusinessUnits || [])
+    : null;
+
   // 3. Validate all rows; track codes/emails seen within this file to catch duplicates
   const seenCodes = new Set();
   const seenEmails = new Set();
@@ -529,12 +536,25 @@ async function importEmployees(filePath, userId, req) {
 
   for (const raw of rawRows) {
     const { errors, data } = validateRow(raw, existingCodes, seenCodes, existingEmails, seenEmails);
-    const { ids: businessUnitIds, errors: buErrors } = resolveRowBusinessUnitIds(raw, buNameMap, childrenByParent);
+    const resolvedRowBus = resolveRowBusinessUnitIds(raw, buNameMap, childrenByParent);
+    let businessUnitIds = resolvedRowBus.ids;
+    const buErrors = [...resolvedRowBus.errors];
+    if (hrRule && businessUnitIds.length === 0 && buErrors.length === 0) {
+      if (hrRule.leafIds.length === 1) {
+        businessUnitIds = hrRule.defaultIds;
+      } else if (hrRule.leafIds.length > 1) {
+        buErrors.push('Business Unit is required - you are mapped to more than one Business Unit / Sub-BU. Fill the "Business Units" column (and "Sub BU" when the Business Unit has Sub-BUs).');
+      }
+    }
     const allErrors = buErrors.length ? [...errors, ...buErrors] : errors;
     if (allErrors.length) {
       errorRows.push({ row: raw._rowNum, errors: allErrors });
     } else {
       data.business_unit_ids = businessUnitIds;
+      if (hrRule && businessUnitIds.length > 0) {
+        // The employee's home BU is the BU / Sub-BU HR chose for this row, not the one active in the header.
+        data.hr_company_id = businessUnitIds.find((id) => hrRule.leafIds.includes(id)) || businessUnitIds[0];
+      }
       validRows.push(data);
       seenCodes.add(data.employee_code);
       seenEmails.add(data.email);
@@ -564,14 +584,15 @@ async function importEmployees(filePath, userId, req) {
   const credentials = [];
 
   for (const row of validRows) {
-    const { email, business_unit_ids: businessUnitIds, ...employeeFields } = row;
+    const { email, business_unit_ids: businessUnitIds, hr_company_id: hrCompanyId, ...employeeFields } = row;
+    const rowCompanyId = hrCompanyId != null ? hrCompanyId : companyId;
     try {
       await sequelize.transaction(async (transaction) => {
         const employee = await employeeRepository.create({
           ...employeeFields,
           email,
           password: DEFAULT_IMPORT_PASSWORD,
-          company_id: companyId,
+          company_id: rowCompanyId,
           admin_id: tenantAdminId,
           created_by: userId,
           updated_by: userId,
@@ -587,7 +608,7 @@ async function importEmployees(filePath, userId, req) {
           await employeeBusinessUnitRepository.replaceForEmployee(employee.id, businessUnitIds, userId, transaction);
         }
 
-        await employeeServicePOMappingService.autoMapCentralisedServicePOs(employee.id, companyId, userId, transaction);
+        await employeeServicePOMappingService.autoMapCentralisedServicePOs(employee.id, rowCompanyId, userId, transaction);
       });
       importedCount++;
     } catch (dbErr) {

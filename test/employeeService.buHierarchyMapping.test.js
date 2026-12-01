@@ -12,6 +12,9 @@ const { Role, Company, sequelize } = require('../src/models');
 const employeeService = require('../src/services/employeeService');
 // Tenant (owning Admin) resolution is a DB lookup — pinned here; code uniqueness is checked per Admin tenant.
 require('../src/services/companyAccessControlService').resolveTenantAdminId = async () => 7;
+// update() now also clears stale per-role BU exclusions on every BU save - a DB write these tests never
+// want (the ones that care about it stub it again locally, see runUpdate()).
+require('../src/repositories/employeeBusinessUnitRoleExclusionRepository').clearForBusinessUnits = async () => {};
 
 /**
  * BU Hierarchy / Sub-BU support — "map BU + Sub-BU, compulsory": a Business
@@ -337,6 +340,27 @@ test('update(): a Parent the Employee already holds a Sub-BU of is not rejected 
   });
   // Accepted; the held Sub-BU (42, outside the actor's reach here) is kept untouched.
   assert.deepEqual(sortNum(out.replaced), [40, 42]);
+});
+
+test('update(): dropping every active Sub-BU (in the caller reach) and keeping only the Parent is rejected - the held Sub-BU no longer exempts it', async () => {
+  await assert.rejects(runUpdate({
+    existingBuIds: [40, 42],
+    roles: EMP_ROLE,
+    companies: [{ id: 40, company_name: 'DATA + AI', status: 'active' }, { id: 42, company_name: 'DAS', parent_business_unit_id: 40, status: 'active' }],
+    parentRows: [{ id: 42, parent_business_unit_id: 40 }], hasChildrenIds: [40],
+    submitted: [40], ctx: { ...AUTH_CONTEXT, companyId: 40, employeeBusinessUnits: [40, 42] },
+  }), /have Sub-BUs/);
+});
+
+test('update(): a Parent whose only held Sub-BU is now inactive is not rejected as bare (nothing active to drop)', async () => {
+  const out = await runUpdate({
+    existingBuIds: [40, 42],
+    roles: EMP_ROLE,
+    companies: [{ id: 40, company_name: 'DATA + AI', status: 'active' }, { id: 42, company_name: 'DAS', parent_business_unit_id: 40, status: 'inactive' }],
+    parentRows: [{ id: 43, parent_business_unit_id: 40 }], hasChildrenIds: [40],
+    submitted: [40], ctx: { ...AUTH_CONTEXT, companyId: 40, employeeBusinessUnits: [40, 42] },
+  });
+  assert.ok(out.replaced.includes(40));
 });
 
 test('update(): a BU Admin cannot change the BUs/roles of their OWN record (SELF_MAPPING_NOT_ALLOWED), but can for another employee', async () => {

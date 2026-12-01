@@ -70,23 +70,41 @@ const findBusinessUnitsByEmployeeIds = async (employeeIds) => {
       {
         model: Company,
         as: 'businessUnit',
-        attributes: ['id', 'company_name', 'parent_business_unit_id'],
+        attributes: ['id', 'company_name', 'parent_business_unit_id', 'entity_id'],
         where: { is_deleted: false },
         required: true,
         // BU Hierarchy — one batched join (not per-row) so the Employee
         // Master list can render "Technology -> Development" for every row
-        // on the page; null for a Parent BU.
-        include: [{ model: Company, as: 'parent', attributes: ['id', 'company_name'], required: false }],
+        // on the page; null for a Parent BU. The Entity of the BU (and of its Parent, which a Sub-BU
+        // inherits) rides along in the same query so the list can show an Entity Name per BU.
+        include: [
+          { model: Entity, as: 'entity', attributes: ['id', 'entity_name'], required: false },
+          {
+            model: Company,
+            as: 'parent',
+            attributes: ['id', 'company_name', 'entity_id'],
+            required: false,
+            include: [{ model: Entity, as: 'entity', attributes: ['id', 'entity_name'], required: false }],
+          },
+        ],
       },
     ],
   });
-  return grants.map((grant) => ({
-    employee_id: grant.employee_id,
-    id: grant.businessUnit.id,
-    name: grant.businessUnit.company_name,
-    parent_business_unit_id: grant.businessUnit.parent_business_unit_id,
-    parent_business_unit_name: grant.businessUnit.parent ? grant.businessUnit.parent.company_name : null,
-  }));
+  return grants.map((grant) => {
+    const bu = grant.businessUnit;
+    // A Sub-BU has no Entity of its own - it inherits its Parent's.
+    const entity = (bu.entity && bu.entity.id != null ? bu.entity : null)
+      || (bu.parent && bu.parent.entity ? bu.parent.entity : null);
+    return {
+      employee_id: grant.employee_id,
+      id: bu.id,
+      name: bu.company_name,
+      parent_business_unit_id: bu.parent_business_unit_id,
+      parent_business_unit_name: bu.parent ? bu.parent.company_name : null,
+      entity_id: entity ? entity.id : null,
+      entity_name: entity ? entity.entity_name : null,
+    };
+  });
 };
 
 /**
